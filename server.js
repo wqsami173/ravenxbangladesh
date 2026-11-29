@@ -549,10 +549,17 @@ function buildEventMetadata(input, uploaded, previous = {}) {
     certificate_template_url: uploaded.certificateTemplate || input.certificateTemplateUrl || previousDesigns.certificate_template_url || defaultCertificate,
     certificate_example_url: uploaded.certificateExample || input.certificateExampleUrl || previousDesigns.certificate_example_url || ''
   };
-  const distances = input.distances.map((distance, index) => ({
-    ...distance,
-    medal_image: uploaded['medal_' + index] || distance.medal_image || ''
-  }));
+  const previousDistanceStock = new Map((previous.distances || []).map((distance) => [
+    normalizeDistanceValue(distance.value || distance.label), distance.slots_remaining
+  ]));
+  const distances = input.distances.map((distance, index) => {
+    const savedSlots = previousDistanceStock.get(normalizeDistanceValue(distance.value || distance.label));
+    return {
+      ...distance,
+      ...(savedSlots !== undefined ? { slots_remaining: savedSlots } : {}),
+      medal_image: uploaded['medal_' + index] || distance.medal_image || ''
+    };
+  });
   return {
     ...previous,
     location: input.location,
@@ -646,15 +653,29 @@ async function persistAdminEvent(req, res, existingId = null) {
   }
 }
 
+const SHADOW_SPRINT_INITIAL_STOCK = Object.freeze({ '3.1km': 7, '6.66km': 0, '13km': 18 });
+
+function normalizeDistanceValue(value) {
+  return String(value || '').toLowerCase().replace(/\s+/g, '');
+}
+
+function shadowSprintStock(distance) {
+  const key = normalizeDistanceValue(distance.value || distance.label);
+  const stored = distance.slots_remaining;
+  const remaining = stored !== undefined && stored !== null && Number.isFinite(Number(stored))
+    ? Math.max(0, Number(stored))
+    : SHADOW_SPRINT_INITIAL_STOCK[key];
+  return { key, remaining };
+}
+
 function serializeEvent(row) {
   if (!row) return null;
   const metadata = { ...(row.metadata || {}) };
   if (row.slug === 'shadow-sprint-2026') {
-    const limits = { '13km': 27, '6.66km': 0, '3.1km': 11 };
-    metadata.distances = (metadata.distances || []).map((distance) => ({
-      ...distance,
-      slot_limit: limits[String(distance.value || distance.label || '').toLowerCase().replace(/\s+/g, '')] ?? distance.slot_limit
-    }));
+    metadata.distances = (metadata.distances || []).map((distance) => {
+      const stock = shadowSprintStock(distance);
+      return { ...distance, slots_remaining: stock.remaining, slot_limit: stock.remaining };
+    });
   }
   return {
     id: row.id,
@@ -691,7 +712,9 @@ app.get('/api/events', asyncRoute(async (req, res) => {
   const events = await Promise.all(result.rows.map(async (row) => {
     const event = serializeEvent(row);
     const distances = event.metadata?.distances || [];
-    if (distances.some((item) => Number.isFinite(Number(item.slot_limit)))) {
+    if (event.slug === 'shadow-sprint-2026') {
+      event.metadata.distances = distances.map((item) => ({ ...item, slots_left: Number(item.slots_remaining) || 0 }));
+    } else if (distances.some((item) => Number.isFinite(Number(item.slot_limit)))) {
       const counts = await pool.query(
         "SELECT selected_distance,COUNT(*)::int AS used FROM registrations WHERE event_id=$1 AND registration_status='APPROVED' GROUP BY selected_distance",
         [row.id]
@@ -714,7 +737,9 @@ app.get('/api/events/:slug', asyncRoute(async (req, res) => {
   if (!row) return res.status(404).json({ error: 'Event not found.' });
   const event = serializeEvent(row);
   const distances = event.metadata?.distances || [];
-  if (distances.some((item) => Number.isFinite(Number(item.slot_limit)))) {
+  if (event.slug === 'shadow-sprint-2026') {
+    event.metadata.distances = distances.map((item) => ({ ...item, slots_left: Number(item.slots_remaining) || 0 }));
+  } else if (distances.some((item) => Number.isFinite(Number(item.slot_limit)))) {
     const counts = await pool.query(
       "SELECT selected_distance,COUNT(*)::int AS used FROM registrations WHERE event_id=$1 AND registration_status='APPROVED' GROUP BY selected_distance",
       [row.id]
@@ -2031,20 +2056,35 @@ app.patch('/api/admin/registrations/:registrationId', requireAdmin, writeLimiter
     }
 
     // Serialize approvals per event so simultaneous approvals cannot oversell a distance.
-    await client.query('SELECT id FROM events WHERE id=$1 FOR UPDATE', [registration.event_id]);
-    const distanceConfig = (registration.event_metadata?.distances || []).find((item) =>
-      String(item.value || item.label || '').toLowerCase() === String(registration.selected_distance || '').toLowerCase()
+    const lockedEvent = await client.query(
+      'SELECT id,metadata FROM events WHERE id=$1 FOR UPDATE', [registration.event_id]
     );
-    const shadowLimits = { '13km': 27, '6.66km': 0, '3.1km': 11 };
-    const slotLimit = registration.event_slug === 'shadow-sprint-2026'
-      ? shadowLimits[String(registration.selected_distance || '').toLowerCase().replace(/\s+/g, '')]
-      : Number(distanceConfig?.slot_limit);
-    if (Number.isFinite(Number(slotLimit))) {
+    const eventMetadata = lockedEvent.rows[0]?.metadata || {};
+    const eventDistances = Array.isArray(eventMetadata.distances) ? eventMetadata.distances : [];
+    const selectedDistanceKey = normalizeDistanceValue(registration.selected_distance);
+    const distanceIndex = eventDistances.findIndex((item) =>
+      normalizeDistanceValue(item.value || item.label) === selectedDistanceKey
+    );
+    const distanceConfig = distanceIndex >= 0 ? eventDistances[distanceIndex] : null;
+    if (registration.event_slug === 'shadow-sprint-2026'
+      && Object.prototype.hasOwnProperty.call(SHADOW_SPRINT_INITIAL_STOCK, selectedDistanceKey)) {
+      const stock = shadowSprintStock(distanceConfig || { value: registration.selected_distance });
+      if (!Number.isFinite(Number(stock.remaining)) || Number(stock.remaining) <= 0) {
+        throw new HttpError(409, 'This distance is sold out. Please choose another distance.');
+      }
+      const updatedDistances = eventDistances.map((item, index) => index === distanceIndex
+        ? { ...item, slots_remaining: Number(stock.remaining) - 1 }
+        : item);
+      await client.query(
+        'UPDATE events SET metadata=$1::jsonb,updated_at=NOW() WHERE id=$2',
+        [JSON.stringify({ ...eventMetadata, distances: updatedDistances }), registration.event_id]
+      );
+    } else if (Number.isFinite(Number(distanceConfig?.slot_limit))) {
       const approved = await client.query(
         "SELECT COUNT(*)::int AS used FROM registrations WHERE event_id=$1 AND selected_distance=$2 AND registration_status='APPROVED'",
         [registration.event_id, registration.selected_distance]
       );
-      if (Number(approved.rows[0].used) >= Number(slotLimit)) {
+      if (Number(approved.rows[0].used) >= Number(distanceConfig.slot_limit)) {
         throw new HttpError(409, 'No slots remain for this distance.');
       }
     }
