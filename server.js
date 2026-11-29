@@ -653,7 +653,7 @@ function serializeEvent(row) {
     const limits = { '13km': 27, '6.66km': 0, '3.1km': 11 };
     metadata.distances = (metadata.distances || []).map((distance) => ({
       ...distance,
-      slot_limit: limits[String(distance.value || '').toLowerCase()] ?? distance.slot_limit
+      slot_limit: limits[String(distance.value || distance.label || '').toLowerCase().replace(/\s+/g, '')] ?? distance.slot_limit
     }));
   }
   return {
@@ -1252,7 +1252,7 @@ async function submitRegistration(req, res) {
   const metadata = event.metadata || {};
   const distances = Array.isArray(metadata.distances) ? metadata.distances : [];
   if (!distances.some((item) => item.value === parsed.data.distance)) throw new HttpError(400, 'Choose a distance offered by this event.');
-  if (event.slug === 'shadow-sprint-2026' && String(parsed.data.distance).toLowerCase() === '6.66km') {
+  if (event.slug === 'shadow-sprint-2026' && String(parsed.data.distance).toLowerCase().replace(/\s+/g, '') === '6.66km') {
     throw new HttpError(409, '6.66 KM is sold out. Please choose another distance.');
   }
   const fee = feeForEvent(metadata, parsed.data.category);
@@ -2037,7 +2037,7 @@ app.patch('/api/admin/registrations/:registrationId', requireAdmin, writeLimiter
     );
     const shadowLimits = { '13km': 27, '6.66km': 0, '3.1km': 11 };
     const slotLimit = registration.event_slug === 'shadow-sprint-2026'
-      ? shadowLimits[String(registration.selected_distance || '').toLowerCase()]
+      ? shadowLimits[String(registration.selected_distance || '').toLowerCase().replace(/\s+/g, '')]
       : Number(distanceConfig?.slot_limit);
     if (Number.isFinite(Number(slotLimit))) {
       const approved = await client.query(
